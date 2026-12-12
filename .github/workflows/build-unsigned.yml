@@ -1,0 +1,110 @@
+
+name: Build MobileDiffuser Unsigned IPA
+
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  build:
+    name: Build iOS IPA
+    runs-on: macos-15
+    timeout-minutes: 90
+
+    steps:
+      - name: Checkout MobileDiffuser
+        uses: actions/checkout@v4
+        with:
+          repository: ${{ github.repository }}
+          path: src/MobileDiffuser
+          fetch-depth: 1
+
+      - name: Checkout Z-Image MLX
+        uses: actions/checkout@v4
+        with:
+          repository: nanguoyu/z-image-swift-mlx
+          path: src/z-image-swift-mlx
+          fetch-depth: 1
+
+      - name: Checkout FLUX.2 engine
+        uses: actions/checkout@v4
+        with:
+          repository: nanguoyu/flux2-diffusion-engine
+          path: src/flux2-diffusion-engine
+          fetch-depth: 1
+
+      - name: Select Xcode and inspect environment
+        run: |
+          set -euo pipefail
+          xcodebuild -version
+          xcodebuild -showsdks
+          xcodebuild -list \
+            -project src/MobileDiffuser/MobileDiffuser.xcodeproj
+
+      - name: Prepare local signing config
+        run: |
+          set -euo pipefail
+          cd src/MobileDiffuser
+          cp Signing.xcconfig.example Signing.xcconfig
+
+      - name: Resolve Swift packages
+        run: |
+          set -euo pipefail
+          xcodebuild \
+            -resolvePackageDependencies \
+            -project src/MobileDiffuser/MobileDiffuser.xcodeproj \
+            -scheme MobileDiffuser
+
+      - name: Build unsigned iOS app
+        run: |
+          set -euo pipefail
+
+          xcodebuild \
+            -project src/MobileDiffuser/MobileDiffuser.xcodeproj \
+            -scheme MobileDiffuser \
+            -configuration Release \
+            -sdk iphoneos \
+            -destination 'generic/platform=iOS' \
+            -derivedDataPath "$RUNNER_TEMP/MobileDiffuserDerivedData" \
+            CODE_SIGNING_ALLOWED=NO \
+            CODE_SIGNING_REQUIRED=NO \
+            CODE_SIGN_IDENTITY="" \
+            DEVELOPMENT_TEAM="" \
+            build
+
+      - name: Package unsigned IPA
+        run: |
+          set -euo pipefail
+
+          APP="$RUNNER_TEMP/MobileDiffuserDerivedData/Build/Products/Release-iphoneos/MobileDiffuser.app"
+          OUT="$RUNNER_TEMP/ipa-output"
+
+          test -d "$APP"
+          rm -rf "$OUT"
+          mkdir -p "$OUT/Payload"
+
+          ditto "$APP" "$OUT/Payload/MobileDiffuser.app"
+
+          # Ensure no stale signing material is included.
+          rm -rf "$OUT/Payload/MobileDiffuser.app/_CodeSignature"
+          rm -f "$OUT/Payload/MobileDiffuser.app/embedded.mobileprovision"
+
+          cd "$OUT"
+          zip -qry "$GITHUB_WORKSPACE/MobileDiffuser-unsigned.ipa" Payload
+
+          cd "$GITHUB_WORKSPACE"
+          test -s MobileDiffuser-unsigned.ipa
+          unzip -l MobileDiffuser-unsigned.ipa | grep 'Payload/MobileDiffuser.app/Info.plist'
+
+          shasum -a 256 MobileDiffuser-unsigned.ipa
+          ls -lh MobileDiffuser-unsigned.ipa
+
+      - name: Upload IPA artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: MobileDiffuser-unsigned-IPA
+          path: MobileDiffuser-unsigned.ipa
+          if-no-files-found: error
+          retention-days: 7

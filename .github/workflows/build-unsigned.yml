@@ -32,20 +32,34 @@ jobs:
           repository: nanguoyu/flux2-diffusion-engine
           path: src/flux2-diffusion-engine
 
-      # 2. Select Xcode
+      # 2. Create ignored signing configuration
+      - name: Prepare Signing Configuration
+        run: |
+          set -euo pipefail
+
+          cd src/MobileDiffuser
+
+          if [ ! -f Signing.xcconfig.example ]; then
+            echo "::error::Signing.xcconfig.example not found"
+            exit 1
+          fi
+
+          cp Signing.xcconfig.example Signing.xcconfig
+
+          echo "Signing configuration created:"
+          cat Signing.xcconfig
+
+      # 3. Select Xcode
       - name: Select Xcode 16.4
         run: |
           set -euo pipefail
 
           sudo xcode-select -s /Applications/Xcode_16.4.app/Contents/Developer
 
-          echo "=== Xcode ==="
           xcodebuild -version
-
-          echo "=== iOS SDK ==="
           xcrun --sdk iphoneos --show-sdk-version
 
-      # 3. Resolve Swift packages
+      # 4. Resolve Swift packages
       - name: Resolve Swift packages
         run: |
           set -euo pipefail
@@ -60,7 +74,7 @@ jobs:
             -scheme MobileDiffuser \
             -derivedDataPath "$DERIVED_DATA"
 
-      # 4. Patch Qwen35VLM
+      # 5. Patch Qwen35VLM
       - name: Patch Qwen35VLM Swift 6 isolation
         run: |
           set -euo pipefail
@@ -74,14 +88,11 @@ jobs:
 
           if [ -z "$FILE" ]; then
             echo "::error::Qwen35VLM.swift not found"
-            echo "=== Available checkouts ==="
-            find "$CHECKOUTS" -maxdepth 3 -type d | head -100
             exit 1
           fi
 
           echo "Found: $FILE"
 
-          # Fix file permissions before modifying SwiftPM checkout.
           sudo chown "$(id -un):$(id -gn)" "$FILE"
           chmod u+w "$FILE"
 
@@ -111,7 +122,7 @@ jobs:
           print("Patch verification passed.")
           PY
 
-      # 5. Build
+      # 6. Build unsigned iOS app
       - name: Build unsigned iOS app
         run: |
           set -o pipefail
@@ -131,7 +142,7 @@ jobs:
             DEVELOPMENT_TEAM="" \
             build 2>&1 | tee "$RUNNER_TEMP/build.log"
 
-      # 6. Package IPA
+      # 7. Package IPA
       - name: Package IPA
         run: |
           set -euo pipefail
@@ -144,7 +155,6 @@ jobs:
 
           if [ ! -d "$APP_PATH" ]; then
             echo "::error::MobileDiffuser.app not found"
-            echo "=== Build products ==="
             find "$DERIVED_DATA/Build/Products" -maxdepth 3 -print || true
             exit 1
           fi
@@ -157,10 +167,10 @@ jobs:
           cd "$IPA_ROOT"
           /usr/bin/zip -r -q MobileDiffuser.ipa Payload
 
-          echo "=== IPA generated ==="
+          echo "IPA generated:"
           ls -lh MobileDiffuser.ipa
 
-      # 7. Upload IPA
+      # 8. Upload IPA
       - name: Upload IPA artifact
         uses: actions/upload-artifact@v4
         with:
@@ -169,7 +179,7 @@ jobs:
           if-no-files-found: error
           retention-days: 7
 
-      # 8. Upload build log if build fails
+      # 9. Upload build log on failure
       - name: Upload build log
         if: failure()
         uses: actions/upload-artifact@v4

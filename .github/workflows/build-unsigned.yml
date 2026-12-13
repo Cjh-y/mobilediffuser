@@ -1,124 +1,139 @@
-name: Build MobileDiffuser Unsigned IPA
+
+name: Build MobileDiffuser IPA
 
 on:
-workflow_dispatch:
+  workflow_dispatch:
+  push:
 
 permissions:
-contents: read
+  contents: read
 
 jobs:
-build:
-name: Build iOS IPA
-runs-on: macos-15
-timeout-minutes: 90
+  build:
+    runs-on: macos-15
 
-env:
-  DERIVED_DATA: ${{ runner.temp }}/MobileDiffuserDerivedData
-steps:
-  - name: Checkout MobileDiffuser
-    uses: actions/checkout@v4
-    with:
-      repository: ${{ github.repository }}
-      path: src/MobileDiffuser
-      fetch-depth: 1
-  - name: Checkout Z-Image MLX
-    uses: actions/checkout@v4
-    with:
-      repository: nanguoyu/z-image-swift-mlx
-      path: src/z-image-swift-mlx
-      fetch-depth: 1
-  - name: Checkout FLUX.2 engine
-    uses: actions/checkout@v4
-    with:
-      repository: nanguoyu/flux2-diffusion-engine
-      path: src/flux2-diffusion-engine
-      fetch-depth: 1
-  - name: Select Xcode 16.4 and inspect environment
-    run: |
-      set -euo pipefail
-      sudo xcode-select -s /Applications/Xcode_16.4.app/Contents/Developer
-      xcodebuild -version
-      xcodebuild -showsdks
-      xcodebuild -list \
-        -project src/MobileDiffuser/MobileDiffuser.xcodeproj
-  - name: Prepare local signing config
-    run: |
-      set -euo pipefail
-      cd src/MobileDiffuser
-      cp Signing.xcconfig.example Signing.xcconfig
-  - name: Resolve Swift packages
-    run: |
-      set -euo pipefail
-      xcodebuild \
-        -resolvePackageDependencies \
-        -project src/MobileDiffuser/MobileDiffuser.xcodeproj \
-        -scheme MobileDiffuser \
-        -derivedDataPath "$DERIVED_DATA"
-  - name: Patch Qwen35VLM Swift 6 isolation
-    run: |
-      set -euo pipefail
-      FLUX_PACKAGE="$DERIVED_DATA/SourcePackages/checkouts/flux-2-swift-mlx"
-      SOURCE="$FLUX_PACKAGE/Sources/FluxTextEncoders/Model/Qwen35/Qwen35VLM.swift"
-      test -f "$SOURCE"
-      python3 - "$SOURCE" <<'PY'
-      import pathlib
-      import sys
-      path = pathlib.Path(sys.argv[1])
-      source = path.read_text()
-      old = "public class Qwen35VLM {"
-      new = "@MainActor\npublic class Qwen35VLM {"
-      if new in source:
-          print("Qwen35VLM isolation patch already applied.")
-      elif old in source:
-          path.write_text(source.replace(old, new, 1))
-          print("Applied @MainActor to Qwen35VLM.")
-      else:
-          raise SystemExit(
-              "Unexpected Qwen35VLM declaration. "
-              "Dependency source changed; refusing to patch blindly."
-          )
-      PY
-      echo "=== Applied dependency patch ==="
-      grep -n -B 2 -A 3 "class Qwen35VLM" "$SOURCE"
-  - name: Build unsigned iOS app
-    run: |
-      set -euo pipefail
-      xcodebuild \
-        -project src/MobileDiffuser/MobileDiffuser.xcodeproj \
-        -scheme MobileDiffuser \
-        -configuration Release \
-        -sdk iphoneos \
-        -destination 'generic/platform=iOS' \
-        -derivedDataPath "$DERIVED_DATA" \
-        CODE_SIGNING_ALLOWED=NO \
-        CODE_SIGNING_REQUIRED=NO \
-        CODE_SIGN_IDENTITY="" \
-        DEVELOPMENT_TEAM="" \
-        build
-  - name: Package unsigned IPA
-    run: |
-      set -euo pipefail
-      APP="$DERIVED_DATA/Build/Products/Release-iphoneos/MobileDiffuser.app"
-      OUT="$RUNNER_TEMP/ipa-output"
-      test -d "$APP"
-      rm -rf "$OUT"
-      mkdir -p "$OUT/Payload"
-      ditto "$APP" "$OUT/Payload/MobileDiffuser.app"
-      # Remove signing material.
-      rm -rf "$OUT/Payload/MobileDiffuser.app/_CodeSignature"
-      rm -f "$OUT/Payload/MobileDiffuser.app/embedded.mobileprovision"
-      cd "$OUT"
-      zip -qry "$GITHUB_WORKSPACE/MobileDiffuser-unsigned.ipa" Payload
-      cd "$GITHUB_WORKSPACE"
-      test -s MobileDiffuser-unsigned.ipa
-      unzip -l MobileDiffuser-unsigned.ipa \
-        | grep 'Payload/MobileDiffuser.app/Info.plist'
-      shasum -a 256 MobileDiffuser-unsigned.ipa
-      ls -lh MobileDiffuser-unsigned.ipa
-  - name: Upload IPA artifact
-    uses: actions/upload-artifact@v4
-    with:
-      name: MobileDiffuser-unsigned-IPA
-      path: MobileDiffuser-unsigned.ipa
-      if-no-files-found: error
-      retention-days: 7
+    steps:
+      - name: Checkout MobileDiffuser
+        uses: actions/checkout@v4
+        with:
+          repository: nanguoyu/MobileDiffuser
+          path: src/MobileDiffuser
+
+      - name: Checkout Z-Image Swift MLX
+        uses: actions/checkout@v4
+        with:
+          repository: nanguoyu/z-image-swift-mlx
+          path: src/z-image-swift-mlx
+
+      - name: Checkout Flux2 Diffusion Engine
+        uses: actions/checkout@v4
+        with:
+          repository: nanguoyu/flux2-diffusion-engine
+          path: src/flux2-diffusion-engine
+
+      - name: Select Xcode 16.4
+        run: |
+          sudo xcode-select -s /Applications/Xcode_16.4.app/Contents/Developer
+          xcodebuild -version
+          xcrun --sdk iphoneos --show-sdk-version
+
+      - name: Resolve Swift packages
+        run: |
+          set -euo pipefail
+
+          DERIVED_DATA="$RUNNER_TEMP/MobileDiffuserDerivedData"
+
+          xcodebuild \
+            -resolvePackageDependencies \
+            -project src/MobileDiffuser/MobileDiffuser.xcodeproj \
+            -scheme MobileDiffuser \
+            -derivedDataPath "$DERIVED_DATA"
+
+      - name: Patch Qwen35VLM Swift 6 isolation
+        run: |
+          set -euo pipefail
+
+          DERIVED_DATA="$RUNNER_TEMP/MobileDiffuserDerivedData"
+          CHECKOUTS="$DERIVED_DATA/SourcePackages/checkouts"
+
+          FILE="$(find "$CHECKOUTS" \
+            -path '*/Sources/FluxTextEncoders/Model/Qwen35/Qwen35VLM.swift' \
+            -print -quit)"
+
+          if [ -z "$FILE" ]; then
+            echo "::error::Qwen35VLM.swift not found"
+            find "$CHECKOUTS" -maxdepth 3 -type d | head -100
+            exit 1
+          fi
+
+          echo "Found: $FILE"
+
+          python3 - "$FILE" <<'PY'
+          from pathlib import Path
+          import sys
+
+          path = Path(sys.argv[1])
+          source = path.read_text()
+
+          old = "public class Qwen35VLM {"
+          new = "@MainActor\npublic class Qwen35VLM {"
+
+          if new in source:
+              print("Patch already applied.")
+          elif old in source:
+              path.write_text(source.replace(old, new, 1))
+              print("Patch applied successfully.")
+          else:
+              raise SystemExit(
+                  "Expected Qwen35VLM class declaration was not found."
+              )
+          PY
+
+      - name: Build unsigned iOS app
+        run: |
+          set -o pipefail
+
+          DERIVED_DATA="$RUNNER_TEMP/MobileDiffuserDerivedData"
+
+          xcodebuild \
+            -project src/MobileDiffuser/MobileDiffuser.xcodeproj \
+            -scheme MobileDiffuser \
+            -configuration Release \
+            -sdk iphoneos \
+            -destination 'generic/platform=iOS' \
+            -derivedDataPath "$DERIVED_DATA" \
+            CODE_SIGNING_ALLOWED=NO \
+            CODE_SIGNING_REQUIRED=NO \
+            CODE_SIGN_IDENTITY="" \
+            DEVELOPMENT_TEAM="" \
+            build 2>&1 | tee "$RUNNER_TEMP/build.log"
+
+      - name: Package IPA
+        run: |
+          set -euo pipefail
+
+          DERIVED_DATA="$RUNNER_TEMP/MobileDiffuserDerivedData"
+          APP_PATH="$DERIVED_DATA/Build/Products/Release-iphoneos/MobileDiffuser.app"
+          IPA_DIR="$RUNNER_TEMP/ipa/Payload"
+
+          if [ ! -d "$APP_PATH" ]; then
+            echo "::error::MobileDiffuser.app not found"
+            exit 1
+          fi
+
+          mkdir -p "$IPA_DIR"
+          cp -R "$APP_PATH" "$IPA_DIR/"
+
+          cd "$RUNNER_TEMP/ipa"
+          zip -r -q MobileDiffuser.ipa Payload
+
+          echo "IPA generated:"
+          ls -lh MobileDiffuser.ipa
+
+      - name: Upload IPA artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: MobileDiffuser-unsigned-IPA
+          path: ${{ runner.temp }}/ipa/MobileDiffuser.ipa
+          if-no-files-found: error
+          retention-days: 7

@@ -124,30 +124,26 @@ jobs:
             exit 1
           fi
 
-          if ! grep -R -F "$EXPECTED_REVISION" $RESOLVED_FILES >/dev/null; then
+          if ! grep -R -F "$EXPECTED_REVISION" $RESOLVED_FILES >/dev/null ||
+             ! grep -R -F "$EXPECTED_REPOSITORY" $RESOLVED_FILES >/dev/null; then
             echo "::error::Resolved flux-2-swift-mlx revision does not match $EXPECTED_REVISION"
             grep -R -n -A 8 -B 3 'flux-2-swift-mlx' $RESOLVED_FILES > "$DIAGNOSTICS/flux-resolved-state.txt" || true
             exit 1
           fi
 
-          if ! grep -R -F "$EXPECTED_REPOSITORY" $RESOLVED_FILES >/dev/null; then
-            echo "::error::Resolved package is not from $EXPECTED_REPOSITORY"
+          CHECKOUTS="$(find "$DERIVED_DATA/SourcePackages/checkouts" -maxdepth 2 -type d -name 'flux-2-swift-mlx' 2>/dev/null)"
+          if [ -z "$CHECKOUTS" ]; then
+            echo "::error::Resolved flux-2-swift-mlx checkout was not found"
             exit 1
           fi
-
-          CHECKOUTS="$(find "$DERIVED_DATA/SourcePackages/checkouts" -maxdepth 2 -type d -name 'flux-2-swift-mlx' 2>/dev/null)"
-          if [ -n "$CHECKOUTS" ]; then
-            while IFS= read -r CHECKOUT; do
-              ACTUAL_REVISION="$(git -C "$CHECKOUT" rev-parse HEAD)"
-              if [ "$ACTUAL_REVISION" != "$EXPECTED_REVISION" ]; then
-                echo "::error::flux-2-swift-mlx checkout is $ACTUAL_REVISION, expected $EXPECTED_REVISION"
-                exit 1
-              fi
-              echo "Verified flux-2-swift-mlx checkout $ACTUAL_REVISION at $CHECKOUT"
-            done <<< "$CHECKOUTS"
-          else
-            echo "Verified pinned Package.resolved state (no separate SourcePackages checkout directory was present)."
-          fi
+          while IFS= read -r CHECKOUT; do
+            ACTUAL_REVISION="$(git -C "$CHECKOUT" rev-parse HEAD)"
+            if [ "$ACTUAL_REVISION" != "$EXPECTED_REVISION" ]; then
+              echo "::error::flux-2-swift-mlx checkout is $ACTUAL_REVISION, expected $EXPECTED_REVISION"
+              exit 1
+            fi
+            echo "Verified flux-2-swift-mlx checkout $ACTUAL_REVISION at $CHECKOUT"
+          done <<< "$CHECKOUTS"
 
       - name: Build Release for generic iOS arm64 without signing
         shell: bash

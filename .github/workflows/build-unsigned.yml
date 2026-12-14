@@ -1,5 +1,4 @@
-
-name: Build MobileDiffuser IPA
+name: Build MobileDiffuser unsigned IPA
 
 on:
   workflow_dispatch:
@@ -11,180 +10,244 @@ permissions:
 jobs:
   build:
     runs-on: macos-15
+    timeout-minutes: 120
 
     steps:
-      # 1. Checkout repositories
+      - name: Initialize diagnostics
+        run: |
+          set -euo pipefail
+          DIAGNOSTICS="$RUNNER_TEMP/MobileDiffuser-diagnostics"
+          mkdir -p "$DIAGNOSTICS"
+          : > "$DIAGNOSTICS/build.log"
+          : > "$DIAGNOSTICS/resolve-packages.log"
+          : > "$DIAGNOSTICS/failed-command.txt"
+          : > "$DIAGNOSTICS/compile-errors.txt"
+          printf 'Build has not started.\n' > "$DIAGNOSTICS/status.txt"
+
       - name: Checkout MobileDiffuser
         uses: actions/checkout@v4
         with:
-          repository: nanguoyu/MobileDiffuser
           path: src/MobileDiffuser
 
       - name: Checkout Z-Image Swift MLX
         uses: actions/checkout@v4
         with:
           repository: nanguoyu/z-image-swift-mlx
+          ref: main
           path: src/z-image-swift-mlx
 
       - name: Checkout Flux2 Diffusion Engine
         uses: actions/checkout@v4
         with:
           repository: nanguoyu/flux2-diffusion-engine
+          ref: main
           path: src/flux2-diffusion-engine
 
-      # 2. Create ignored signing configuration
-      - name: Prepare Signing Configuration
+      - name: Prepare unsigned-build signing configuration
         run: |
           set -euo pipefail
-
           cd src/MobileDiffuser
+          if [ ! -f Signing.xcconfig ]; then
+            test -f Signing.xcconfig.example
+            cp Signing.xcconfig.example Signing.xcconfig
+          fi
+          echo "Signing.xcconfig is present; no Apple team or certificate is required."
 
-          if [ ! -f Signing.xcconfig.example ]; then
-            echo "::error::Signing.xcconfig.example not found"
+      - name: Select and verify Xcode 16.4
+        run: |
+          set -euo pipefail
+          DIAGNOSTICS="$RUNNER_TEMP/MobileDiffuser-diagnostics"
+          XCODE_PATH=/Applications/Xcode_16.4.app/Contents/Developer
+          if [ ! -d "$XCODE_PATH" ]; then
+            echo "::error::Xcode 16.4 is not installed at $XCODE_PATH"
+            exit 1
+          fi
+          sudo xcode-select --switch "$XCODE_PATH"
+          {
+            echo "=== Xcode ==="
+            xcodebuild -version
+            echo
+            echo "=== Swift ==="
+            swift --version
+            echo
+            echo "=== iOS SDK ==="
+            xcrun --sdk iphoneos --show-sdk-version
+            echo
+            echo "=== Host architecture ==="
+            uname -m
+          } | tee "$DIAGNOSTICS/toolchain.txt"
+          SDK_VERSION="$(xcrun --sdk iphoneos --show-sdk-version)"
+          if [ "$SDK_VERSION" != "18.5" ]; then
+            echo "::error::Expected iOS SDK 18.5, found $SDK_VERSION"
             exit 1
           fi
 
-          cp Signing.xcconfig.example Signing.xcconfig
-
-          echo "Signing configuration created:"
-          cat Signing.xcconfig
-
-      # 3. Select Xcode
-      - name: Select Xcode 16.4
-        run: |
-          set -euo pipefail
-
-          sudo xcode-select -s /Applications/Xcode_16.4.app/Contents/Developer
-
-          xcodebuild -version
-          xcrun --sdk iphoneos --show-sdk-version
-
-      # 4. Resolve Swift packages
       - name: Resolve Swift packages
+        shell: bash
         run: |
-          set -euo pipefail
-
+          set -uo pipefail
           DERIVED_DATA="$RUNNER_TEMP/MobileDiffuserDerivedData"
-
+          DIAGNOSTICS="$RUNNER_TEMP/MobileDiffuser-diagnostics"
           mkdir -p "$DERIVED_DATA"
-
-          xcodebuild \
+          echo "Resolving Swift packages using Xcode 16.4..."
+          RESOLVE_COMMAND=(
+            xcodebuild
             -resolvePackageDependencies \
             -project src/MobileDiffuser/MobileDiffuser.xcodeproj \
             -scheme MobileDiffuser \
             -derivedDataPath "$DERIVED_DATA"
+          )
+          printf '%q ' "${RESOLVE_COMMAND[@]}" > "$DIAGNOSTICS/failed-command.txt"
+          printf '\n' >> "$DIAGNOSTICS/failed-command.txt"
+          "${RESOLVE_COMMAND[@]}" 2>&1 | tee "$DIAGNOSTICS/resolve-packages.log"
+          RESOLVE_STATUS=${PIPESTATUS[0]}
+          if [ "$RESOLVE_STATUS" -ne 0 ]; then
+            printf 'Swift package resolution failed with exit code %s.\n' "$RESOLVE_STATUS" \
+              > "$DIAGNOSTICS/status.txt"
+            grep -n -E -B 8 -A 12 '(^|[[:space:]])error:|fatal error:' "$DIAGNOSTICS/resolve-packages.log" \
+              > "$DIAGNOSTICS/compile-errors.txt" || true
+          fi
+          exit "$RESOLVE_STATUS"
 
-      # 5. Patch Qwen35VLM
-      - name: Patch Qwen35VLM Swift 6 isolation
+      - name: Verify pinned flux-2-swift-mlx revision
+        shell: bash
         run: |
           set -euo pipefail
-
           DERIVED_DATA="$RUNNER_TEMP/MobileDiffuserDerivedData"
-          CHECKOUTS="$DERIVED_DATA/SourcePackages/checkouts"
+          EXPECTED_REVISION="c3b03a5708bdae896b7ac725dbe45382396d6242"
+          EXPECTED_REPOSITORY="Cjh-y/flux-2-swift-mlx"
+          DIAGNOSTICS="$RUNNER_TEMP/MobileDiffuser-diagnostics"
 
-          FILE="$(find "$CHECKOUTS" \
-            -path '*/Sources/FluxTextEncoders/Model/Qwen35/Qwen35VLM.swift' \
-            -print -quit)"
-
-          if [ -z "$FILE" ]; then
-            echo "::error::Qwen35VLM.swift not found"
+          RESOLVED_FILES="$(find "$DERIVED_DATA" "$PWD/src/MobileDiffuser" "$PWD/src/flux2-diffusion-engine" -type f -name Package.resolved 2>/dev/null)"
+          if [ -z "$RESOLVED_FILES" ]; then
+            echo "::error::No Package.resolved found after dependency resolution"
             exit 1
           fi
 
-          echo "Found: $FILE"
+          if ! grep -R -F "$EXPECTED_REVISION" $RESOLVED_FILES >/dev/null; then
+            echo "::error::Resolved flux-2-swift-mlx revision does not match $EXPECTED_REVISION"
+            grep -R -n -A 8 -B 3 'flux-2-swift-mlx' $RESOLVED_FILES > "$DIAGNOSTICS/flux-resolved-state.txt" || true
+            exit 1
+          fi
 
-          sudo chown "$(id -un):$(id -gn)" "$FILE"
-          chmod u+w "$FILE"
+          if ! grep -R -F "$EXPECTED_REPOSITORY" $RESOLVED_FILES >/dev/null; then
+            echo "::error::Resolved package is not from $EXPECTED_REPOSITORY"
+            exit 1
+          fi
 
-          python3 - "$FILE" <<'PY'
-          from pathlib import Path
-          import sys
+          CHECKOUTS="$(find "$DERIVED_DATA/SourcePackages/checkouts" -maxdepth 2 -type d -name 'flux-2-swift-mlx' 2>/dev/null)"
+          if [ -n "$CHECKOUTS" ]; then
+            while IFS= read -r CHECKOUT; do
+              ACTUAL_REVISION="$(git -C "$CHECKOUT" rev-parse HEAD)"
+              if [ "$ACTUAL_REVISION" != "$EXPECTED_REVISION" ]; then
+                echo "::error::flux-2-swift-mlx checkout is $ACTUAL_REVISION, expected $EXPECTED_REVISION"
+                exit 1
+              fi
+              echo "Verified flux-2-swift-mlx checkout $ACTUAL_REVISION at $CHECKOUT"
+            done <<< "$CHECKOUTS"
+          else
+            echo "Verified pinned Package.resolved state (no separate SourcePackages checkout directory was present)."
+          fi
 
-          path = Path(sys.argv[1])
-          source = path.read_text()
-
-          old = "public class Qwen35VLM {"
-          new = "@MainActor\npublic class Qwen35VLM {"
-
-          if new in source:
-              print("Patch already applied.")
-          elif old in source:
-              path.write_text(source.replace(old, new, 1))
-              print("Patch applied successfully.")
-          else:
-              raise SystemExit(
-                  "Expected Qwen35VLM class declaration not found."
-              )
-
-          if new not in path.read_text():
-              raise SystemExit("Patch verification failed.")
-
-          print("Patch verification passed.")
-          PY
-
-      # 6. Build unsigned iOS app
-      - name: Build unsigned iOS app
+      - name: Build Release for generic iOS arm64 without signing
+        shell: bash
         run: |
-          set -o pipefail
-
+          set -uo pipefail
           DERIVED_DATA="$RUNNER_TEMP/MobileDiffuserDerivedData"
+          DIAGNOSTICS="$RUNNER_TEMP/MobileDiffuser-diagnostics"
+          BUILD_LOG="$DIAGNOSTICS/build.log"
+          BUILD_COMMAND=(
+            xcodebuild
+            -project src/MobileDiffuser/MobileDiffuser.xcodeproj
+            -scheme MobileDiffuser
+            -configuration Release
+            -sdk iphoneos
+            -destination 'generic/platform=iOS'
+            -derivedDataPath "$DERIVED_DATA"
+            -verbose
+            SWIFT_VERSION=6.0
+            SWIFT_STRICT_CONCURRENCY=complete
+            ARCHS=arm64
+            CODE_SIGNING_ALLOWED=NO
+            CODE_SIGNING_REQUIRED=NO
+            CODE_SIGN_IDENTITY=
+            build
+          )
+          printf '%q ' "${BUILD_COMMAND[@]}" > "$DIAGNOSTICS/failed-command.txt"
+          printf '\n' >> "$DIAGNOSTICS/failed-command.txt"
+          echo "Building MobileDiffuser (Release, generic iOS, arm64, Swift 6, unsigned)..."
+          "${BUILD_COMMAND[@]}" 2>&1 | tee "$BUILD_LOG"
+          BUILD_STATUS=${PIPESTATUS[0]}
+          if [ "$BUILD_STATUS" -eq 0 ]; then
+            printf 'Release build succeeded.\n' > "$DIAGNOSTICS/status.txt"
+          else
+            printf 'Release build failed with exit code %s.\n' "$BUILD_STATUS" > "$DIAGNOSTICS/status.txt"
+            grep -n -E -B 8 -A 12 '(^|[[:space:]])error:|fatal error:' "$BUILD_LOG" \
+              > "$DIAGNOSTICS/compile-errors.txt" || true
+          fi
+          exit "$BUILD_STATUS"
 
-          xcodebuild \
-            -project src/MobileDiffuser/MobileDiffuser.xcodeproj \
-            -scheme MobileDiffuser \
-            -configuration Release \
-            -sdk iphoneos \
-            -destination 'generic/platform=iOS' \
-            -derivedDataPath "$DERIVED_DATA" \
-            CODE_SIGNING_ALLOWED=NO \
-            CODE_SIGNING_REQUIRED=NO \
-            CODE_SIGN_IDENTITY="" \
-            DEVELOPMENT_TEAM="" \
-            build 2>&1 | tee "$RUNNER_TEMP/build.log"
-
-      # 7. Package IPA
-      - name: Package IPA
+      - name: Package and verify unsigned IPA
+        if: success()
         run: |
           set -euo pipefail
-
           DERIVED_DATA="$RUNNER_TEMP/MobileDiffuserDerivedData"
-
+          IPA_ROOT="$RUNNER_TEMP/MobileDiffuser-ipa"
           APP_PATH="$DERIVED_DATA/Build/Products/Release-iphoneos/MobileDiffuser.app"
-          IPA_ROOT="$RUNNER_TEMP/ipa"
-          PAYLOAD="$IPA_ROOT/Payload"
-
           if [ ! -d "$APP_PATH" ]; then
-            echo "::error::MobileDiffuser.app not found"
-            find "$DERIVED_DATA/Build/Products" -maxdepth 3 -print || true
+            echo "::error::MobileDiffuser.app not found at $APP_PATH"
+            find "$DERIVED_DATA/Build/Products" -maxdepth 4 -print || true
             exit 1
           fi
-
           rm -rf "$IPA_ROOT"
-          mkdir -p "$PAYLOAD"
+          mkdir -p "$IPA_ROOT/Payload"
+          ditto "$APP_PATH" "$IPA_ROOT/Payload/MobileDiffuser.app"
+          (
+            cd "$IPA_ROOT"
+            /usr/bin/zip -r -q MobileDiffuser-unsigned.ipa Payload
+            /usr/bin/unzip -t MobileDiffuser-unsigned.ipa
+          )
+          ls -lh "$IPA_ROOT/MobileDiffuser-unsigned.ipa"
 
-          cp -R "$APP_PATH" "$PAYLOAD/"
-
-          cd "$IPA_ROOT"
-          /usr/bin/zip -r -q MobileDiffuser.ipa Payload
-
-          echo "IPA generated:"
-          ls -lh MobileDiffuser.ipa
-
-      # 8. Upload IPA
-      - name: Upload IPA artifact
+      - name: Upload unsigned IPA
+        if: success()
         uses: actions/upload-artifact@v4
         with:
           name: MobileDiffuser-unsigned-IPA
-          path: ${{ runner.temp }}/ipa/MobileDiffuser.ipa
+          path: ${{ runner.temp }}/MobileDiffuser-ipa/MobileDiffuser-unsigned.ipa
           if-no-files-found: error
           retention-days: 7
 
-      # 9. Upload build log on failure
-      - name: Upload build log
-        if: failure()
+      - name: Collect Xcode activity logs and compile error context
+        if: always()
+        shell: bash
+        run: |
+          set +e
+          DIAGNOSTICS="$RUNNER_TEMP/MobileDiffuser-diagnostics"
+          DERIVED_DATA="$RUNNER_TEMP/MobileDiffuserDerivedData"
+          mkdir -p "$DIAGNOSTICS/xcactivitylogs"
+          find "$DERIVED_DATA/Logs/Build" -type f -name '*.xcactivitylog' \
+            -exec cp -p {} "$DIAGNOSTICS/xcactivitylogs/" \; 2>/dev/null
+          if [ ! -s "$DIAGNOSTICS/compile-errors.txt" ]; then
+            grep -n -E -B 8 -A 12 '(^|[[:space:]])error:|fatal error:' \
+              "$DIAGNOSTICS/build.log" "$DIAGNOSTICS/resolve-packages.log" \
+              > "$DIAGNOSTICS/compile-errors.txt"
+          fi
+          {
+            echo "=== Failed/last build command ==="
+            cat "$DIAGNOSTICS/failed-command.txt"
+            echo
+            echo "=== Job outcome ==="
+            cat "$DIAGNOSTICS/status.txt"
+          } > "$DIAGNOSTICS/summary.txt"
+
+      - name: Upload build diagnostics
+        if: always()
         uses: actions/upload-artifact@v4
         with:
-          name: MobileDiffuser-build-log
-          path: ${{ runner.temp }}/build.log
-          if-no-files-found: ignore
-          retention-days: 7
+          name: MobileDiffuser-build-diagnostics
+          path: |
+            ${{ runner.temp }}/MobileDiffuser-diagnostics/
+            ${{ runner.temp }}/MobileDiffuserDerivedData/Logs/Build/**/*.xcactivitylog
+          if-no-files-found: warn
+          retention-days: 14

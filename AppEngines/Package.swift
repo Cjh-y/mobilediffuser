@@ -15,14 +15,17 @@ let package = Package(
     platforms: [.iOS(.v17), .macOS(.v14)],
     products: [.library(name: "AppEngines", targets: ["AppEngines"])],
     dependencies: [
-        .package(path: "../../flux2-diffusion-engine"),
+        .package(
+            url: "https://github.com/Cjh-y/flux2-diffusion-engine-wrapper",
+            revision: "c448dcc5d18b2ec7d1f373ec39973d8341fe50c6"
+        ),
         .package(path: "../SDCppEngine"),
     ],
     targets: [
         .target(
             name: "AppEngines",
             dependencies: [
-                .product(name: "Flux2DiffusionEngine", package: "flux2-diffusion-engine"),
+                .product(name: "Flux2DiffusionEngine", package: "flux2-diffusion-engine-wrapper"),
                 .product(name: "SDCppEngine", package: "SDCppEngine"),
             ]
         ),

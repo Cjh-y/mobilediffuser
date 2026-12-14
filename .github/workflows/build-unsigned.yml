@@ -36,20 +36,6 @@ jobs:
           ref: main
           path: src/z-image-swift-mlx
 
-      - name: Checkout Flux2 Diffusion Engine
-        uses: actions/checkout@v4
-        with:
-          repository: nanguoyu/flux2-diffusion-engine
-          ref: main
-          path: src/flux2-diffusion-engine
-
-      - name: Checkout fixed flux-2-swift-mlx fork
-        uses: actions/checkout@v4
-        with:
-          repository: Cjh-y/flux-2-swift-mlx
-          ref: c3b03a5708bdae896b7ac725dbe45382396d6242
-          path: src/flux-2-swift-mlx
-
       - name: Prepare unsigned-build signing configuration
         run: |
           set -euo pipefail
@@ -116,41 +102,69 @@ jobs:
           fi
           exit "$RESOLVE_STATUS"
 
-      - name: Verify pinned flux-2-swift-mlx revision
+      - name: Verify pinned wrapper and Qwen dependency revisions
         shell: bash
         run: |
           set -euo pipefail
           DERIVED_DATA="$RUNNER_TEMP/MobileDiffuserDerivedData"
-          EXPECTED_REVISION="c3b03a5708bdae896b7ac725dbe45382396d6242"
-          EXPECTED_REPOSITORY="Cjh-y/flux-2-swift-mlx"
+          EXPECTED_WRAPPER_REVISION="c448dcc5d18b2ec7d1f373ec39973d8341fe50c6"
+          EXPECTED_QWEN_REVISION="c3b03a5708bdae896b7ac725dbe45382396d6242"
           DIAGNOSTICS="$RUNNER_TEMP/MobileDiffuser-diagnostics"
-
-          RESOLVED_FILES="$(find "$DERIVED_DATA" "$PWD/src/MobileDiffuser" "$PWD/src/flux2-diffusion-engine" -type f -name Package.resolved 2>/dev/null)"
-          if [ -z "$RESOLVED_FILES" ]; then
-            echo "::error::No Package.resolved found after dependency resolution"
+          RESOLVED_FILE="$PWD/src/MobileDiffuser/MobileDiffuser.xcodeproj/project.xcworkspace/xcshareddata/swiftpm/Package.resolved"
+          if [ ! -f "$RESOLVED_FILE" ]; then
+            echo "::error::Xcode Package.resolved not found at $RESOLVED_FILE"
             exit 1
           fi
+          cp "$RESOLVED_FILE" "$DIAGNOSTICS/Package.resolved"
 
-          if ! grep -R -F "$EXPECTED_REVISION" $RESOLVED_FILES >/dev/null ||
-             ! grep -R -F "$EXPECTED_REPOSITORY" $RESOLVED_FILES >/dev/null; then
-            echo "::error::Resolved flux-2-swift-mlx revision does not match $EXPECTED_REVISION"
-            grep -R -n -A 8 -B 3 'flux-2-swift-mlx' $RESOLVED_FILES > "$DIAGNOSTICS/flux-resolved-state.txt" || true
-            exit 1
-          fi
+          python3 - "$RESOLVED_FILE" "$EXPECTED_WRAPPER_REVISION" "$EXPECTED_QWEN_REVISION" <<'PY'
+          import json
+          import sys
 
-          CHECKOUTS="$(find "$DERIVED_DATA/SourcePackages/checkouts" -maxdepth 2 -type d -name 'flux-2-swift-mlx' 2>/dev/null)"
-          if [ -z "$CHECKOUTS" ]; then
-            echo "::error::Resolved flux-2-swift-mlx checkout was not found"
-            exit 1
-          fi
-          while IFS= read -r CHECKOUT; do
-            ACTUAL_REVISION="$(git -C "$CHECKOUT" rev-parse HEAD)"
-            if [ "$ACTUAL_REVISION" != "$EXPECTED_REVISION" ]; then
-              echo "::error::flux-2-swift-mlx checkout is $ACTUAL_REVISION, expected $EXPECTED_REVISION"
+          path, wrapper_revision, qwen_revision = sys.argv[1:]
+          with open(path, encoding="utf-8") as resolved_file:
+              resolved = json.load(resolved_file)
+          pins = resolved.get("pins", resolved.get("object", {}).get("pins", []))
+          expected = {
+              "flux2-diffusion-engine-wrapper": (
+                  "https://github.com/Cjh-y/flux2-diffusion-engine-wrapper",
+                  wrapper_revision,
+              ),
+              "flux-2-swift-mlx": (
+                  "https://github.com/Cjh-y/flux-2-swift-mlx",
+                  qwen_revision,
+              ),
+          }
+          for identity, (location, revision) in expected.items():
+              matches = [pin for pin in pins if pin.get("identity") == identity]
+              if len(matches) != 1:
+                  raise SystemExit(f"Expected exactly one {identity} pin, found {len(matches)}")
+              pin = matches[0]
+              if pin.get("location") != location or pin.get("state", {}).get("revision") != revision:
+                  raise SystemExit(
+                      f"{identity} resolved to {pin.get('location')} @ "
+                      f"{pin.get('state', {}).get('revision')}, expected {location} @ {revision}"
+                  )
+              print(f"Verified Package.resolved: {identity} @ {revision}")
+          PY
+
+          for PACKAGE in flux2-diffusion-engine-wrapper flux-2-swift-mlx; do
+            CHECKOUT="$DERIVED_DATA/SourcePackages/checkouts/$PACKAGE"
+            if [ ! -d "$CHECKOUT" ]; then
+              echo "::error::SwiftPM checkout not found: $CHECKOUT"
               exit 1
             fi
-            echo "Verified flux-2-swift-mlx checkout $ACTUAL_REVISION at $CHECKOUT"
-          done <<< "$CHECKOUTS"
+            ACTUAL_REVISION="$(git -C "$CHECKOUT" rev-parse HEAD)"
+            case "$PACKAGE" in
+              flux2-diffusion-engine-wrapper) EXPECTED_REVISION="$EXPECTED_WRAPPER_REVISION" ;;
+              flux-2-swift-mlx) EXPECTED_REVISION="$EXPECTED_QWEN_REVISION" ;;
+            esac
+            if [ "$ACTUAL_REVISION" != "$EXPECTED_REVISION" ]; then
+              echo "::error::$PACKAGE checkout is $ACTUAL_REVISION, expected $EXPECTED_REVISION"
+              exit 1
+            fi
+            echo "Verified SwiftPM checkout: $PACKAGE @ $ACTUAL_REVISION"
+          done
 
       - name: Build Release for generic iOS arm64 without signing
         shell: bash
@@ -231,6 +245,10 @@ jobs:
           mkdir -p "$DIAGNOSTICS/xcactivitylogs"
           find "$DERIVED_DATA/Logs/Build" -type f -name '*.xcactivitylog' \
             -exec cp -p {} "$DIAGNOSTICS/xcactivitylogs/" \; 2>/dev/null
+          RESOLVED_FILE="src/MobileDiffuser/MobileDiffuser.xcodeproj/project.xcworkspace/xcshareddata/swiftpm/Package.resolved"
+          if [ -f "$RESOLVED_FILE" ]; then
+            cp -p "$RESOLVED_FILE" "$DIAGNOSTICS/Package.resolved"
+          fi
           if [ ! -s "$DIAGNOSTICS/compile-errors.txt" ]; then
             grep -n -E -B 8 -A 12 '(^|[[:space:]])error:|fatal error:' \
               "$DIAGNOSTICS/build.log" "$DIAGNOSTICS/resolve-packages.log" \

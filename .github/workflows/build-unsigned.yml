@@ -43,6 +43,13 @@ jobs:
           ref: main
           path: src/flux2-diffusion-engine
 
+      - name: Checkout fixed flux-2-swift-mlx fork
+        uses: actions/checkout@v4
+        with:
+          repository: Cjh-y/flux-2-swift-mlx
+          ref: c3b03a5708bdae896b7ac725dbe45382396d6242
+          path: src/flux-2-swift-mlx
+
       - name: Prepare unsigned-build signing configuration
         run: |
           set -euo pipefail
